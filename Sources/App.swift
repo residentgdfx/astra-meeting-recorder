@@ -72,13 +72,14 @@ struct Controls: View {
         if model.active {
             Text(duration(model.meter.seconds))
             Button(model.stage == .paused ? "继续录音" : "暂停录音") { model.togglePause() }
-            if model.withMic {
+            if model.withMic && model.source != .microphone {
                 Picker("麦克风",selection:$model.micMode) {
                     if model.tencent { Text("跟随会议开麦").tag(MicMode.follow) }
                     Text("持续录制").tag(MicMode.on)
                     Text("关闭麦克风录音").tag(MicMode.off)
                 }
             }
+            if model.tencent { SharingMenu(model:model,menuBar:true) }
             Button("停止并保存") { model.stop() }
         }
         if !model.jobs.isEmpty { Text(model.progress) }
@@ -87,6 +88,38 @@ struct Controls: View {
         Button("退出会议录音") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
+private struct SharingMenu: View {
+    @ObservedObject var model: Session
+    var menuBar = false
+    @ViewBuilder func item(_ option:SharedAudio, _ text:String) -> some View {
+        Button { model.selectSharing(option) } label: {
+            if model.sharing == option { Label(text,systemImage:"checkmark") }
+            else { Text(text) }
+        }
+    }
+    var body: some View {
+        Menu {
+            item(.off,"不额外录入")
+            item(.system,"全部系统声音（含通知音）")
+            Divider()
+            Section("选择播放声音的应用") {
+                ForEach(model.sharingApps.keys.sorted { (model.sharingApps[$0] ?? "") < (model.sharingApps[$1] ?? "") },id:\.self) { id in
+                    let name = model.sharingApps[id] ?? id
+                    item(.application(id,name),name)
+                }
+            }
+            Divider()
+            Button("刷新应用列表") { model.refreshApps() }
+        } label: {
+            let name = model.switching ? "正在切换…" : model.sharing.label
+            Text((menuBar ? "本机共享声音 · " : "") + (name.count > 16 ? String(name.prefix(15))+"…" : name))
+                .font(.system(size:13))
+        }.menuStyle(.borderlessButton).fixedSize()
+         .disabled(model.switching || !(model.stage == .ready || model.active))
+         .help("选择自己共享时播放声音的应用。该应用的所有窗口都将录入，直到手动关闭或结束录音。")
+    }
+}
+
 struct MainView: View {
     @ObservedObject var model: Session
     var status: String {
@@ -108,18 +141,22 @@ struct MainView: View {
             (model.micMode == .on || model.micState == .speaking) {
             return "已允许录麦，但还没有声音。请检查麦克风或换设备试音。"
         }
+        if model.source == .microphone { return "只录所选麦克风，可随时暂停、继续。停止后保存一份完整录音。" }
+        if model.source == .system {
+            return model.micMode == .on ? "录入全部系统声音和麦克风，包括通知音。建议戴耳机。" : "录入全部系统声音，包括通知音。需要旁白时请开启麦克风。"
+        }
         if model.active && model.meter.seconds >= 8 && !model.meter.heard && model.micMode == .off {
-            return "尚未收到对方的声音。单人试录需要开启麦克风。"
+            return "尚未收到播放声音。单人试录可开启麦克风。"
         }
         if model.micMode == .follow {
             if model.active {
                 switch model.micState {
                 case .speaking: return model.meter.micHeard ? "已录到麦克风声音。" : "已检测到开麦，等待麦克风声音。"
-                case .muted: return "已检测到静音，只录制对方的声音。"
-                case .unknown: return "未读到开麦状态，只录对方。可显示会议工具栏或改为持续录制。"
+                case .muted: return "已检测到静音，暂不录入麦克风。"
+                case .unknown: return "未读到开麦状态，暂不录麦。请展开会议工具栏。"
                 }
             }
-            return "保持腾讯会议工具栏可见，方便识别开麦状态。"
+            return "对方共享的声音随会议录入。自己共享时，选择播放应用，并在腾讯会议勾选「同时共享电脑声音」。"
         }
         if model.micMode == .on {
             if model.active && model.meter.seconds >= 12 && !model.meter.micHeard {
@@ -127,7 +164,7 @@ struct MainView: View {
             }
             return "会议内静音时也会录到自己。建议戴耳机，减少回声。"
         }
-        return model.tencent ? "只录腾讯会议客户端的声音，不录麦克风。" : "会录下所有应用的声音，包括通知音。"
+        return "麦克风已关闭，只录会议和所选共享声音。"
     }
     var uncertain:Bool { model.stage == .recording && model.micMode == .follow && model.micState == .unknown }
     var body: some View {
@@ -157,7 +194,7 @@ struct MainView: View {
         }
         .preferredColorScheme(.light).foregroundStyle(ink).tint(iris)
         .buttonStyle(.plain)
-        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in model.refresh(); model.refreshDevices() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in model.refresh(); model.refreshDevices(); model.refreshApps() }
         .alert(item:$model.notice) { n in
             if let pane = n.settings {
                 return Alert(title:Text("需要系统权限"),message:Text(n.message),
@@ -179,6 +216,10 @@ struct MainView: View {
                 }
             }.foregroundStyle(brand)
             Text("会议录音").font(.system(size:19,weight:.bold))
+            if let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String {
+                Text("v"+version).font(.system(size:11,weight:.medium,design:.rounded)).foregroundStyle(iris)
+                    .padding(.horizontal,7).frame(height:19).background(iris.opacity(0.075),in:Capsule())
+            }
             Spacer()
             Button { model.open(model.root) } label: {
                 HStack(spacing:6) {
@@ -240,29 +281,40 @@ struct MainView: View {
     var settings:some View {
         VStack(spacing:0) {
             VStack(spacing:0) {
-                configRow("speaker.wave.2","会议音源") {
-                    if model.active {
+                configRow("speaker.wave.2","录音来源") {
+                    if model.active && model.source != .microphone {
                         Text(model.meter.heard ? "已收到" : "等待声音").font(.caption).foregroundStyle(muted)
                         Level(value:model.stage == .recording ? model.meter.system : 0)
                     }
-                    Choice(label:model.tencent ? "仅腾讯会议" : "全部系统声音",selection:$model.tencent,
-                           options:[(true,"仅腾讯会议"),(false,"全部系统声音")])
-                        .disabled(model.stage != .ready)
+                    Choice(label:model.tencent && model.sharing != .off ? "腾讯会议 ＋ 共享声音" : model.source.rawValue,
+                           selection:$model.source,options:RecordingSource.allCases.map{($0,$0.rawValue)})
+                        .disabled(model.stage != .ready || model.testing)
                 }
                 rule
-                configRow("mic","我的麦克风") {
-                    if model.active && model.micMode == .follow {
-                        Text(model.micState == .speaking ? "已开麦" : model.micState == .muted ? "已静音" : "未录麦")
-                            .font(.caption).foregroundStyle(uncertain ? .orange : sea)
+                if model.tencent {
+                    configRow("rectangle.on.rectangle","本机共享声音") {
+                        Text(model.sharing == .off ? "自己共享时选择" : model.sharing == .system ? "含通知音，结束共享后请关闭" : "含该应用所有窗口，分享后请关闭")
+                            .font(.system(size:11)).foregroundStyle(model.sharing == .off ? muted : iris)
+                        SharingMenu(model:model)
                     }
-                    if model.active && model.withMic { Level(value:model.stage == .recording ? model.meter.mic : 0) }
-                    Choice(label:model.micMode.rawValue,selection:$model.micMode,
-                           options:MicMode.allCases.filter{model.tencent || $0 != .follow}.map{($0,$0.rawValue)})
-                        .disabled(model.stage != .ready && !(model.active && model.withMic))
+                    rule
                 }
-                rule
+                if model.source != .microphone {
+                    configRow("mic","我的麦克风") {
+                        if model.active && model.micMode == .follow {
+                            Text(model.micState == .speaking ? "已开麦" : model.micState == .muted ? "已静音" : "未录麦")
+                                .font(.caption).foregroundStyle(uncertain ? .orange : sea)
+                        }
+                        if model.active && model.withMic { Level(value:model.stage == .recording ? model.meter.mic : 0) }
+                        Choice(label:model.micMode.rawValue,selection:$model.micMode,
+                               options:MicMode.allCases.filter{model.tencent || $0 != .follow}.map{($0,$0.rawValue)})
+                            .disabled(model.stage != .ready && !(model.active && model.withMic))
+                    }
+                    rule
+                }
                 configRow("waveform","输入设备") {
-                    if model.testing { Level(value:model.probeLevel) }
+                    if model.source == .microphone && model.active { Level(value:model.stage == .recording ? model.meter.mic : 0) }
+                    else if model.testing { Level(value:model.probeLevel) }
                     else if !model.probeResult.isEmpty && model.stage == .ready {
                         Text(model.probeResult).foregroundStyle(muted).font(.caption).lineLimit(1)
                     }
@@ -309,7 +361,7 @@ struct MainView: View {
             Text(title).font(.system(size:13.5,weight:.medium)).fixedSize()
             Spacer(minLength:3)
             content()
-        }.frame(height:41)
+        }.frame(height:36)
     }
     var rule:some View { Rectangle().fill(edge).frame(height:0.6).padding(.leading,30) }
     var storageRow:some View {
@@ -367,7 +419,7 @@ struct MainView: View {
                         }
                     }
                 }
-            }.frame(maxWidth:.infinity).frame(height:153).surface()
+            }.frame(maxWidth:.infinity).frame(height:141).surface()
         }.padding(.top,18)
     }
 }
@@ -466,14 +518,14 @@ private struct RecordingRow:View {
                 .help("查看录音和字幕")
             Menu {
                 Button("自动判断人数并转写") { model.enqueue(dir) }
-                Menu("指定对端人数") {
+                Menu(model.exists(dir,"会议声音.wav") && model.exists(dir,"麦克风.wav") ? "指定对端人数" : "指定说话人总数") {
                     ForEach(1...12,id:\.self) { n in
                         Button("\(n) 人") { model.enqueue(dir,count:n) }
                     }
                 }
             } label: { Image(systemName:"ellipsis").foregroundStyle(muted) }
                 .smallMenu().disabled(queued).help("转写选项")
-        }.padding(.horizontal,16).frame(height:51)
+        }.padding(.horizontal,16).frame(height:47)
          .background(hover ? iris.opacity(0.034) : Color.clear)
          .overlay(alignment:.bottom) { Rectangle().fill(edge).frame(height:0.6).padding(.leading,56) }
          .onHover { hover = $0 }

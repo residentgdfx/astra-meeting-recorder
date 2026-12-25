@@ -23,31 +23,88 @@ func pcm(_ n: Int, format: AVAudioFormat = mono) throws -> AVAudioPCMBuffer {
     return b
 }
 
-// Both tracks share the same monotonic timeline. Write incrementally, including silent gaps.
+enum RecordingSource: String, CaseIterable {
+    case meeting = "仅腾讯会议"
+    case system = "其他录音（全部系统声音）"
+    case microphone = "录音机（仅麦克风）"
+}
+
+enum SharedAudio: Equatable {
+    case off, application(String, String), system
+    var label: String {
+        switch self {
+        case .off: return "不额外录入"
+        case .application(_,let name): return name
+        case .system: return "全部系统声音"
+        }
+    }
+    static func isTencent(_ id: String) -> Bool {
+        id == "com.tencent.meeting" || id.hasPrefix("com.tencent.meeting.")
+    }
+    func includes(_ id: String) -> Bool {
+        if Self.isTencent(id) { return true }
+        switch self {
+        case .off: return false
+        case .application(let selected,_): return id == selected
+        case .system: return true
+        }
+    }
+}
+
+// Both inputs contribute to one timeline on the serial capture queue. Keep a short
+// overlap in memory for asynchronous delivery. No temporary or separate audio files.
+final class RecordingWriter {
+    private let file: AVAudioFile
+    private var pending: [Float] = []
+    private var written = 0
+    private let block = 8192
+    private let delay = Int(hz * 2.5)
+    private let buffer: AVAudioPCMBuffer
+    init(_ url: URL) throws {
+        buffer = try pcm(block)
+        file = try AVAudioFile(forWriting:url, settings:wavSettings)
+    }
+
+    func add(_ audio: AVAudioPCMBuffer, at start: Int) throws {
+        let count = Int(audio.frameLength)
+        let end = start + count
+        guard end > written else { return }
+        // Drain long silent gaps in blocks, without allocating a meeting-sized array.
+        while start - written >= delay + block { try flush(block) }
+        if end > written + pending.count {
+            pending.append(contentsOf:repeatElement(0, count:end-written-pending.count))
+        }
+        let samples = audio.floatChannelData![0]
+        for i in max(0,written-start)..<count { pending[start-written+i] += samples[i] }
+        while pending.count >= delay + block { try flush(block) }
+    }
+
+    private func flush(_ n: Int) throws {
+        let used = min(n,pending.count)
+        let out = buffer.floatChannelData![0]
+        for i in 0..<used { out[i] = max(-1,min(1,pending[i])) }
+        if used < n { (out+used).initialize(repeating:0,count:n-used) }
+        buffer.frameLength = AVAudioFrameCount(n)
+        try file.write(from:buffer)
+        pending.removeFirst(used)
+        written += n
+    }
+    func finish(to length: Int) throws {
+        defer { file.close() }
+        let end = max(length,written + pending.count)
+        while written < end { try flush(min(end-written,block)) }
+    }
+}
+
 final class Track {
-    private var file: AVAudioFile?
+    private let writer: RecordingWriter?
     private var converter: AVAudioConverter?
     private var ptsOffset: Double?
     private(set) var frames = 0
     var hasSound = false
     var level: Float = 0
-    init() {} // Meter only, no file is created.
-    init(_ url: URL) throws {
-        file = try AVAudioFile(forWriting: url, settings: wavSettings)
-    }
+    init(_ writer: RecordingWriter? = nil) { self.writer = writer }
     func resume() { converter = nil; ptsOffset = nil }
-    func close() { file?.close(); file = nil }
-
-    func pad(to end: Int) throws {
-        guard end > frames else { return }
-        let b = try pcm(min(end - frames, 16_000))
-        b.floatChannelData![0].initialize(repeating: 0, count: Int(b.frameCapacity))
-        while frames < end {
-            b.frameLength = AVAudioFrameCount(min(Int(b.frameCapacity), end - frames))
-            try file?.write(from: b)
-            frames += Int(b.frameLength)
-        }
-    }
 
     func accept(_ sample: CMSampleBuffer, elapsed: Double, origin: Double) throws {
         let n = sample.numSamples
@@ -89,12 +146,12 @@ final class Track {
         let time = timestamp.isFinite && abs(timestamp-arrival) < 2 ? timestamp : arrival
         let target = Int(max(0,time)*hz)
         // Small delivery jitter must not introduce a gap between consecutive packets.
-        if target > frames + 800 { try pad(to: target) }
+        if target > frames + 800 { frames = target }
         var peak: Float = 0
         vDSP_maxmgv(b.floatChannelData![0], 1, &peak, vDSP_Length(count))
         hasSound = hasSound || peak > 0.0002
         level = max(level, peak)
-        try file?.write(from: b)
+        try writer?.add(b, at:frames)
         frames += count
     }
 }
@@ -115,6 +172,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
     let withMic: Bool
     private let queue = DispatchQueue(label: "local.meeting.audio", qos: .userInitiated)
     private var stream: SCStream?
+    private var writer: RecordingWriter?
+    private var inputOnly: DeviceInput?
     private var system: Track?
     private var mic: Track?
     private var origin = 0.0
@@ -132,21 +191,54 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
 
     init(folder: URL, mic: Bool) { self.folder = folder; withMic = mic }
 
-    func start(tencent: Bool, deviceID: String) async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+    private static func filter(for source: RecordingSource, sharing: SharedAudio) async throws -> SCContentFilter {
+        let content = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:false)
         guard let display = content.displays.first else { throw RecorderError("未找到显示器，请解锁 Mac 后重试。") }
-        let filter: SCContentFilter
-        if tencent {
-            let apps = content.applications.filter {
-                $0.bundleIdentifier == "com.tencent.meeting" || $0.bundleIdentifier.hasPrefix("com.tencent.meeting.")
+        if source == .meeting {
+            guard content.applications.contains(where:{SharedAudio.isTencent($0.bundleIdentifier)}) else {
+                throw RecorderError("未检测到腾讯会议，请打开腾讯会议并入会后重试，或切换到其他录音。")
             }
-            guard !apps.isEmpty else {
-                throw RecorderError("请先打开腾讯会议客户端，或改选“全部系统声音”。")
+            if case let .application(id,name) = sharing,
+               !content.applications.contains(where:{$0.bundleIdentifier == id}) {
+                throw RecorderError("未找到“"+name+"”，请先打开它或更改本机共享声音。")
             }
-            filter = SCContentFilter(display: display, including: apps, exceptingWindows: [])
-        } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
+            if sharing != .system {
+                let apps = content.applications.filter { sharing.includes($0.bundleIdentifier) }
+                return SCContentFilter(display:display,including:apps,exceptingWindows:[])
+            }
         }
+        return SCContentFilter(display:display,excludingWindows:[])
+    }
+
+    func updateSharing(_ selection:SharedAudio) async throws {
+        let filter = try await Self.filter(for:.meeting,sharing:selection)
+        guard let stream = queue.sync(execute:{closed ? nil : self.stream}) else { return }
+        try await stream.updateContentFilter(filter)
+    }
+
+    private func prepareFile(systemEnabled:Bool) throws {
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false,
+                                               attributes:[.posixPermissions:0o700])
+        let output = try RecordingWriter(folder.appendingPathComponent("完整录音.wav"))
+        queue.sync {
+            writer = output
+            if systemEnabled { system = Track(output) }
+            if withMic { mic = Track(output) }
+            origin = now
+        }
+    }
+
+    func start(source:RecordingSource, sharing:SharedAudio, deviceID:String) async throws {
+        if source == .microphone {
+            let input = DeviceInput(queue:queue) { [weak self] sample in
+                self?.receive(sample,type:.microphone)
+            }
+            inputOnly = input
+            try prepareFile(systemEnabled:false)
+            try input.run(deviceID)
+            return
+        }
+        let filter = try await Self.filter(for:source,sharing:sharing)
         let cfg = SCStreamConfiguration()
         cfg.width = 4; cfg.height = 4
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
@@ -160,12 +252,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
         let capture = SCStream(filter: filter, configuration: cfg, delegate: self)
         try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         if withMic { try capture.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        system = try Track(folder.appendingPathComponent("会议声音.wav"))
-        if withMic { mic = try Track(folder.appendingPathComponent("麦克风.wav")) }
+        try prepareFile(systemEnabled:true)
         stream = capture
-        origin = now
         try await capture.startCapture()
         queue.sync { if (system?.frames ?? 0) == 0 && (mic?.frames ?? 0) == 0 { origin = now } }
     }
@@ -178,6 +266,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
         }
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        receive(sampleBuffer,type:type)
+    }
+    private func receive(_ sampleBuffer:CMSampleBuffer, type:SCStreamOutputType) {
         guard !closed, !failed, pausedAt == nil, sampleBuffer.isValid else { return }
         do {
             if type == .audio { systemInput = true }
@@ -219,42 +310,31 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
     func stop() async throws {
         let length: Int = queue.sync { closed = true; if pausedAt == nil { pausedAt = now }; return Int(elapsed*hz) }
         if let stream { try? await stream.stopCapture() }
-        stream = nil
+        inputOnly?.stop()
+        inputOnly = nil
         try queue.sync {
-            defer { system?.close(); mic?.close() }
+            stream = nil
+            defer { writer = nil }
+            try writer?.finish(to:failed ? 0 : length)
             guard !failed else { throw RecorderError("请检查磁盘剩余空间和保存目录。") }
-            let end = max(length, system?.frames ?? 0, mic?.frames ?? 0)
-            try system?.pad(to: end)
-            try mic?.pad(to: end)
         }
     }
 }
 
-// Save a convenient combined file in addition to the original independent tracks.
-func mix(_ dir: URL) throws {
-    let a = try AVAudioFile(forReading: dir.appendingPathComponent("会议声音.wav"))
-    let b = try AVAudioFile(forReading: dir.appendingPathComponent("麦克风.wav"))
-    let output = try AVAudioFile(forWriting: dir.appendingPathComponent("完整录音.wav"), settings: wavSettings)
-    let x = try pcm(16384), y = try pcm(16384)
-    while a.framePosition < a.length {
-        try a.read(into: x)
-        try b.read(into: y)
-        let n = Int(x.frameLength)
-        if n == 0 { break }
-        let u = x.floatChannelData![0], v = y.floatChannelData![0]
-        for i in 0..<min(n,Int(y.frameLength)) { u[i] = max(-1, min(1, (u[i]+v[i])*0.85)) }
-        try output.write(from: x)
-    }
-    output.close()
-}
-
-// Probe the selected physical input without recording, playing or saving audio.
-final class InputProbe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private let queue = DispatchQueue(label:"local.meeting.test-input")
+// Both the meter-only test and voice recorder use the microphone directly.
+// This mode requires no screen capture authorization.
+final class DeviceInput: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let receive: ((CMSampleBuffer)->Void)?
     private let track = Track()
     private let session = AVCaptureSession()
     private let output = AVCaptureAudioDataOutput()
     private var startTime = 0.0
+    init(queue:DispatchQueue = DispatchQueue(label:"local.meeting.test-input"),
+         receive:((CMSampleBuffer)->Void)? = nil) {
+        self.queue = queue
+        self.receive = receive
+    }
     func run(_ id:String) throws {
         guard let device = AVCaptureDevice(uniqueID:id) else { throw RecorderError("所选麦克风已断开，请重新选择。") }
         let input = try AVCaptureDeviceInput(device:device)
@@ -268,6 +348,7 @@ final class InputProbe: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         guard session.isRunning else { throw RecorderError("无法启动所选麦克风。") }
     }
     func captureOutput(_ output:AVCaptureOutput,didOutput sample:CMSampleBuffer,from connection:AVCaptureConnection) {
+        if let receive { receive(sample); return }
         let time = CMClockGetTime(CMClockGetHostTimeClock()).seconds
         try? track.accept(sample,elapsed:time-startTime,origin:startTime)
     }

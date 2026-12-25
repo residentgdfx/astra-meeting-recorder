@@ -3,6 +3,14 @@ import AVFoundation
 import SwiftUI
 import ScreenCaptureKit
 
+enum MeetingCheck {
+    case missing, unknownMic, ready
+    static func result(mic:MicMode, state:MicState, sawControls:Bool, confirmed:Bool) -> MeetingCheck {
+        if state != .unknown { return .ready }
+        if !sawControls && !confirmed { return .missing }
+        return mic == .follow ? .unknownMic : .ready
+    }
+}
 enum Stage { case ready, starting, recording, paused, saving }
 struct Notice: Identifiable {
     let id = UUID()
@@ -26,17 +34,64 @@ func duration(_ seconds: Int) -> String {
     @Published var jobs: [Job] = []
     @Published var progress = ""
     @Published var message = ""
-    @Published var tencent = UserDefaults.standard.object(forKey:"tencent") as? Bool ?? true {
+    private let defaults: UserDefaults
+    var tencent: Bool { source == .meeting }
+    @Published var source: RecordingSource = .meeting {
         didSet {
-            UserDefaults.standard.set(tencent,forKey:"tencent")
-            if !tencent && micMode == .follow { micMode = .on }
-            else if tencent && micMode == .on { micMode = .follow }
+            guard source != oldValue else { return }
+            defaults.set(source.rawValue,forKey:"recordingSource")
+            sharing = .off
+            micMode = preferredMic(for:source)
+            message = ""
         }
+    }
+    private func preferredMic(for source: RecordingSource) -> MicMode {
+        if source == .microphone { return .on }
+        let key = source == .meeting ? "meetingMic" : "systemMic"
+        let stored = defaults.string(forKey:key).flatMap(MicMode.init(rawValue:))
+        if source == .system { return stored == .on ? .on : .off }
+        return stored ?? .follow
     }
     @Published var micMode: MicMode = .follow {
         didSet {
-            if stage == .ready { UserDefaults.standard.set(micMode.rawValue,forKey:"micMode") }
+            if stage == .ready && source != .microphone {
+                defaults.set(micMode.rawValue,forKey:tencent ? "meetingMic" : "systemMic")
+            }
             if active { configureMic() }
+        }
+    }
+    @Published private(set) var sharing = SharedAudio.off
+    @Published private(set) var switching = false
+    @Published var sharingApps: [String:String] = [:]
+    func refreshApps() {
+        var apps: [String:String] = [:]
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let id = app.bundleIdentifier, let name = app.localizedName,
+                  id != Bundle.main.bundleIdentifier, !SharedAudio.isTencent(id) else { continue }
+            apps[id] = name
+        }
+        sharingApps = apps
+    }
+    func selectSharing(_ choice:SharedAudio) {
+        guard tencent, !switching, choice != sharing else { return }
+        if stage == .ready { sharing = choice; return }
+        guard active, let stream = capture else { return }
+        switching = true
+        Task {
+            defer { switching = false }
+            do {
+                try await stream.updateSharing(choice)
+                if active && capture === stream { sharing = choice }
+            } catch {
+                if active && capture === stream {
+                    if sharing != .off {
+                        if stage == .recording { togglePause() }
+                        notice = Notice(message:"切换失败，录音已暂停。当前仍为“"+sharing.label+"”，请确认音源后继续。"+error.localizedDescription)
+                    } else {
+                        notice = Notice(message:"未能添加共享声音，仍只录腾讯会议和已启用的麦克风。"+error.localizedDescription)
+                    }
+                }
+            }
         }
     }
     @Published var micState = MicState.unknown
@@ -133,7 +188,7 @@ func duration(_ seconds: Int) -> String {
                 }
                 refreshDevices()
                 guard let id = input?.uniqueID else { throw RecorderError("请重新选择麦克风") }
-                let probe = InputProbe()
+                let probe = DeviceInput()
                 try await Task.detached { try probe.run(id) }.value
                 probeResult = "请说话，不保存"
                 var peak:Float = 0
@@ -155,10 +210,20 @@ func duration(_ seconds: Int) -> String {
     private var pendingError: String?
     private var worker: Process?
 
-    init(storage:RecordingStorage = RecordingStorage()) {
+    init(storage:RecordingStorage = RecordingStorage(), defaults:UserDefaults = .standard) {
+        self.defaults = defaults
         self.storage = storage
         refreshDevices()
-        micMode = UserDefaults.standard.string(forKey:"micMode").flatMap(MicMode.init(rawValue:)) ?? (tencent ? .follow : .on)
+        refreshApps()
+        let oldMeeting = defaults.object(forKey:"tencent") as? Bool ?? true
+        if defaults.string(forKey:"recordingSource") == nil {
+            if let legacy = defaults.string(forKey:"micMode") {
+                defaults.set(legacy,forKey:oldMeeting ? "meetingMic" : "systemMic")
+            }
+            defaults.set((oldMeeting ? RecordingSource.meeting : .system).rawValue,forKey:"recordingSource")
+        }
+        source = defaults.string(forKey:"recordingSource").flatMap(RecordingSource.init(rawValue:)) ?? (oldMeeting ? .meeting : .system)
+        micMode = preferredMic(for:source)
         refresh()
     }
     func refresh() {
@@ -179,13 +244,30 @@ func duration(_ seconds: Int) -> String {
     func prepare() throws {
         try storage.check(root)
     }
-    func start() {
-        guard stage == .ready else { return }
+    private func missingMeeting(clientOpen:Bool) {
+        stage = .ready
+        let alert = NSAlert()
+        alert.messageText = "未检测到腾讯会议"
+        alert.informativeText = clientOpen
+            ? "请确认已加入会议并展开工具栏后重试，或切换到其他录音。"
+            : "请打开腾讯会议并加入会议后重试，或切换到其他录音。"
+        alert.addButton(withTitle:"重试")
+        alert.addButton(withTitle:"切换到其他录音")
+        if clientOpen { alert.addButton(withTitle:"已入会，继续设置") }
+        alert.addButton(withTitle:"取消").keyEquivalent = "\u{1b}"
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: Task { self.start() }
+        case .alertSecondButtonReturn: source = .system
+        case .alertThirdButtonReturn where clientOpen: start(confirmed:true)
+        default: break
+        }
+    }
+    func start(confirmed:Bool = false) {
+        guard stage == .ready, !testing else { return }
         if tencent && NSRunningApplication.runningApplications(withBundleIdentifier:"com.tencent.meeting").isEmpty {
-            notice = Notice(message:"请先打开腾讯会议客户端并入会，再开始录音。也可切换音源为全部系统声音。")
+            missingMeeting(clientOpen:false)
             return
         }
-        guard !testing else { return }
         startingText = "正在连接音源"
         initialMode = micMode
         stage = .starting
@@ -198,22 +280,38 @@ func duration(_ seconds: Int) -> String {
                 try prepare()
                 let free = try root.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity
                 if let free, free < 400_000_000 { throw RecorderError("磁盘空间不足 400 MB，请先清理空间。") }
-                if micMode == .follow {
-                    startingText = "正在检查开麦状态"
+                if tencent && (!confirmed || micMode == .follow) {
+                    startingText = "正在检测腾讯会议"
                     _ = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:false)
                     let check = TencentMicMonitor { _ in }
-                    let state = await check.sample()
+                    var state = await check.sample()
                     if state == .unknown {
+                        // A move to the background can coincide with a transient empty frame.
+                        // No recording has started, so it is safe to recheck before prompting.
+                        try await Task.sleep(for:.milliseconds(180))
+                        state = await check.sample()
+                    }
+                    switch MeetingCheck.result(mic:micMode,state:state,sawControls:check.sawControls,confirmed:confirmed) {
+                    case .ready: break
+                    case .missing:
+                        missingMeeting(clientOpen:true)
+                        return
+                    case .unknownMic:
                         let alert = NSAlert()
-                        alert.messageText = "暂时无法确认你是否开麦"
-                        alert.informativeText = "请显示腾讯会议底部工具栏后重试。也可以只录对方，或本次持续录麦克风（会议里静音时也会录到你）。"
-                        alert.addButton(withTitle:"返回重试")
+                        alert.messageText = "已检测到会议，未能读取开麦状态"
+                        alert.informativeText = "请展开会议工具栏后重试。也可关闭麦克风录音，或本次持续录麦（会议里静音时也会录到你）。"
+                        alert.addButton(withTitle:"重试")
                         alert.addButton(withTitle:"本次持续录麦")
-                        alert.addButton(withTitle:"只录对方")
+                        alert.addButton(withTitle:"不录麦克风")
+                        alert.addButton(withTitle:"取消").keyEquivalent = "\u{1b}"
                         let answer = alert.runModal()
                         if answer == .alertSecondButtonReturn { micMode = .on }
                         else if answer == .alertThirdButtonReturn { micMode = .off }
-                        else { stage = .ready; return }
+                        else {
+                            stage = .ready
+                            if answer == .alertFirstButtonReturn { start() }
+                            return
+                        }
                     }
                     startingText = "正在连接音源"
                 }
@@ -222,14 +320,14 @@ func duration(_ seconds: Int) -> String {
                     guard await AVCaptureDevice.requestAccess(for:.audio) else {
                         micMode = initialMode
                         stage = .ready
-                        notice = Notice(message:"请允许“会议录音”使用麦克风，或关闭麦克风开关后只录会议声音。",settings:"Microphone")
+                        notice = Notice(message:"请允许“会议录音”使用麦克风，或切换到只录系统声音。",settings:"Microphone")
                         return
                     }
                     refreshDevices()
                     guard let id = input?.uniqueID else { throw RecorderError("所选麦克风已断开，请重新选择并试音。") }
                     deviceID = id
                 }
-                let folder = storage.folder(for:Date(),tencent:tencent)
+                let folder = storage.folder(for:Date(),source:source)
                 let stream = Capture(folder:folder,mic:withMic)
                 stream.interrupted = { [weak self] error in
                     Task { @MainActor in
@@ -239,7 +337,7 @@ func duration(_ seconds: Int) -> String {
                 }
                 capture = stream
                 configureMic()
-                try await stream.start(tencent:tencent,deviceID:deviceID)
+                try await stream.start(source:source,sharing:sharing,deviceID:deviceID)
                 stage = .recording
                 if let pendingError { stop(warning:pendingError); return }
                 activity = ProcessInfo.processInfo.beginActivity(options:[.idleSystemSleepDisabled,.userInitiated],
@@ -252,11 +350,12 @@ func duration(_ seconds: Int) -> String {
             } catch {
                 monitorID = UUID()
                 monitor?.stop(); monitor = nil
+                if let capture { try? await capture.stop() }
                 capture = nil
                 micMode = initialMode
                 stage = .ready
                 let code = (error as NSError).code
-                if code == -3801 || (code != -3820 && !(error is RecorderError) && !CGPreflightScreenCaptureAccess()) {
+                if source != .microphone && (code == -3801 || (code != -3820 && !(error is RecorderError) && !CGPreflightScreenCaptureAccess())) {
                     notice = Notice(message:"请在“隐私与安全性 → 屏幕与系统录音”中允许“会议录音”，按系统提示重新打开应用。软件只保存声音。",settings:"ScreenCapture")
                 } else {
                     notice = Notice(message:error.localizedDescription,settings:code == -3820 ? "Microphone" : nil)
@@ -289,22 +388,28 @@ func duration(_ seconds: Int) -> String {
         meter = stream.meter()
         Task {
             var issue = warning
+            var saved = false
             do {
                 try await stream.stop()
-                if stream.withMic { try await Task.detached { try mix(stream.folder) }.value }
+                saved = true
             } catch { issue = error.localizedDescription }
             if let activity { ProcessInfo.processInfo.endActivity(activity) }
             activity = nil
             capture = nil
+            sharing = .off
             micMode = initialMode
             stage = .ready
             let final = stream.meter()
             refresh()
             message = "已保存 " + duration(final.seconds) + " 的录音"
-            if !final.heard && !final.micHeard {
+            if !saved {
+                message = "未能完整保存录音"
+            } else if !final.heard && !final.micHeard {
                 message = "本次未录到声音"
-                if !stream.withMic {
-                    issue = issue ?? "本次只录对方，没有收到会议声音。单人试录请开启麦克风。"
+                if source == .microphone {
+                    issue = issue ?? "未检测到麦克风声音，请检查输入设备并试音。"
+                } else if !stream.withMic {
+                    issue = issue ?? (tencent ? "未收到会议声音。单人试录请开启麦克风。" : "未收到系统声音，请先播放音频再录制。")
                 } else if !final.micInput {
                     issue = issue ?? "没有收到麦克风数据。请检查麦克风权限、选择输入设备并点“试音”。"
                 } else if !final.micAllowed {
@@ -312,13 +417,13 @@ func duration(_ seconds: Int) -> String {
                 } else {
                     issue = issue ?? "两路都没有声音。请先选择正确的输入设备，点“试音”说几句话。"
                 }
-            } else if final.micHeard && !final.heard {
-                message = "已录到你的麦克风，未收到对方声音"
+            } else if source != .microphone && final.micHeard && !final.heard {
+                message = tencent ? "已录到麦克风，未收到会议声音" : "已录到麦克风，未收到系统声音"
             } else if stream.withMic && !final.micHeard && (final.micAllowed || !final.micInput) {
-                issue = issue ?? "已录到对方，但麦克风没有声音。请检查输入设备并点“试音”。"
+                issue = issue ?? "已录到播放的声音，但麦克风没有声音。请检查输入设备并点“试音”。"
             }
             if let issue { notice = Notice(message:issue) }
-            if automatic && (final.heard || final.micHeard) { enqueue(stream.folder) }
+            if saved && automatic && (final.heard || final.micHeard) { enqueue(stream.folder) }
             meter = Meter()
             bars = Array(repeating:0,count:86)
         }
@@ -371,7 +476,7 @@ func duration(_ seconds: Int) -> String {
         } else if job.count != 1 {
             // A diarization failure must not cost the user the transcript.
             jobs.insert(Job(url:job.url,count:1),at:0)
-            notice = Notice(message:"说话人分析未完成，将按单一会议音轨重试转写。原始录音已保留。")
+            notice = Notice(message:"说话人分析未完成，将按单人模式重试转写。原始录音已保留。")
         } else {
             notice = Notice(message:"转写未完成，原始录音仍在。可在录音列表中重新转写。")
         }

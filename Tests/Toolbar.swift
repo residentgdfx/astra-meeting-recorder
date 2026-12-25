@@ -7,6 +7,11 @@ import AppKit
         precondition(MeetingToolbar.interpret([("解除静音",box),other]) == .muted)
         precondition(MeetingToolbar.interpret([("静音",box)]) == .unknown)
         precondition(MeetingToolbar.interpret([("静音",box.offsetBy(dx:0,dy:0.4)),other]) == .unknown)
+        var sawControls = false
+        let share = ("暂停共享",box.offsetBy(dx:0.35,dy:0))
+        precondition(MeetingToolbar.interpret([("解除静音",box),share]) == .muted)
+        precondition(MeetingToolbar.interpret([other,share],onToolbar:{sawControls=true}) == .unknown)
+        precondition(sawControls)
         if CommandLine.arguments.count > 1 {
             let src = CGImageSourceCreateWithURL(URL(fileURLWithPath:CommandLine.arguments[1]) as CFURL,nil)!
             let image = CGImageSourceCreateImageAtIndex(src,0,nil)!

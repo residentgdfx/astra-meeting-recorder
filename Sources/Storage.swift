@@ -41,11 +41,11 @@ struct RecordingStorage {
         try JSONEncoder().encode(next).write(to:settingsFile,options:.atomic)
         preferences = next
     }
-    func folder(for date:Date, tencent:Bool) -> URL {
+    func folder(for date:Date, source:RecordingSource) -> URL {
         let df = DateFormatter()
         df.locale = Locale(identifier:"en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return root.appendingPathComponent(df.string(from:date)+(tencent ? " 腾讯会议" : " 会议"),isDirectory:true)
+        return root.appendingPathComponent(df.string(from:date)+(source == .meeting ? " 腾讯会议" : source == .system ? " 系统录音" : " 麦克风录音"),isDirectory:true)
     }
     func check(_ url:URL) throws {
         let files = FileManager.default
@@ -68,7 +68,8 @@ struct RecordingStorage {
             let children = (try? files.contentsOfDirectory(at:base,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)) ?? []
             return children.filter { dir in
                 dir.path != current?.path && dir.lastPathComponent.range(of:"^[0-9]{4}-[0-9]{2}-[0-9]{2} ",options:.regularExpression) != nil &&
-                files.fileExists(atPath:dir.appendingPathComponent("会议声音.wav").path)
+                (files.fileExists(atPath:dir.appendingPathComponent("完整录音.wav").path) ||
+                 files.fileExists(atPath:dir.appendingPathComponent("会议声音.wav").path))
             }
         }.sorted { $0.lastPathComponent > $1.lastPathComponent }
     }

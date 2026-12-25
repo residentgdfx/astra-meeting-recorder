@@ -43,7 +43,7 @@ static vector<Span> diarize(const SherpaOnnxWave &w, int count) {
             for (int i = 0; i < n; ++i) {
                 int b = max(0, int(a[i].start*rate)), e = min(w.num_samples, int(a[i].end*rate));
                 if (e <= b) continue;
-                // There is only one audio track at the remote end. Avoid decoding overlaps twice.
+                // Overlapping voices share one waveform. Avoid decoding overlaps twice.
                 if (!turns.empty() && b < turns.back().end) {
                     if (e <= turns.back().end) continue;
                     b = turns.back().end = b + (turns.back().end - b)/2;
@@ -105,7 +105,7 @@ static int cut(const float *x, int b, int e) {
 
 static void transcribe(const fs::path &path, const SherpaOnnxOfflineRecognizer *asr,
                        bool mic, int count, vector<Line> &lines) {
-    status(mic ? "分析麦克风" : "分析会议声音");
+    status(mic ? "分析麦克风" : "分析录音");
     unique_ptr<const SherpaOnnxWave, decltype(&SherpaOnnxFreeWave)> wave(
         SherpaOnnxReadWave(path.c_str()), SherpaOnnxFreeWave);
     if (!wave || wave->sample_rate != rate) throw runtime_error("录音文件无法读取");
@@ -121,7 +121,7 @@ static void transcribe(const fs::path &path, const SherpaOnnxOfflineRecognizer *
     for (auto &t: turns) {
         for (int b=t.start; b<t.end;) {
             int p = int(100.0*b/w.num_samples);
-            if (p != lastPercent) status(string(mic ? "转写麦克风  " : "转写会议声音  ")+to_string(p)+"%");
+            if (p != lastPercent) status(string(mic ? "转写麦克风  " : "转写录音  ")+to_string(p)+"%");
             lastPercent = p;
             int e = cut(w.samples, b, t.end);
             int start = b == t.start ? max(0, b-1600) : b;
@@ -137,7 +137,7 @@ static void transcribe(const fs::path &path, const SherpaOnnxOfflineRecognizer *
             text.erase(0, text.find_first_not_of(" \n\t"));
             if (!text.empty()) {
                 int id = names.emplace(t.id, int(names.size()+1)).first->second;
-                string name = mic ? "麦克风" : grouped ? "说话人 "+to_string(id) : "会议声音";
+                string name = mic ? "麦克风" : grouped ? "说话人 "+to_string(id) : "说话人";
                 lines.push_back({b,e,name,text});
             }
             b = e;
@@ -167,8 +167,14 @@ int main(int argc, char **argv) try {
     auto asr = SherpaOnnxCreateOfflineRecognizer(&cfg);
     if (!asr) throw runtime_error("语音模型加载失败");
     vector<Line> lines;
-    transcribe(dir/"会议声音.wav",asr,false,count,lines);
-    if (fs::exists(dir/"麦克风.wav")) transcribe(dir/"麦克风.wav",asr,true,1,lines);
+    // Prefer the original sources for legacy sessions. Never decode the mix twice.
+    if (fs::exists(dir/"会议声音.wav") && fs::exists(dir/"麦克风.wav")) {
+        transcribe(dir/"会议声音.wav",asr,false,count,lines);
+        transcribe(dir/"麦克风.wav",asr,true,1,lines);
+    } else {
+        auto audio = fs::exists(dir/"完整录音.wav") ? "完整录音.wav" : "会议声音.wav";
+        transcribe(dir/audio,asr,false,count,lines);
+    }
     SherpaOnnxDestroyOfflineRecognizer(asr);
     stable_sort(lines.begin(),lines.end(),[](auto &a,auto &b){ return a.start<b.start; });
     ofstream txt(dir/".text.tmp"), sub(dir/".sub.tmp");

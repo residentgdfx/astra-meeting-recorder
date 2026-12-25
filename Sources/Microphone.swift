@@ -29,14 +29,43 @@ enum MicState: Equatable {
 
 // Restrict local recognition to the Tencent toolbar. Never save or transmit an image.
 enum MeetingToolbar {
-    static func recognize(_ image:CGImage) -> MicState {
+    // Use window coordinates throughout. With a cropped sourceRect, even a single-window
+    // snapshot can lose the off-screen part of the toolbar. Ask WindowServer for the
+    // unclipped window, then pass only the bottom strip to Vision, never the desktop.
+    static func read(window: SCWindow, onToolbar: (() -> Void)? = nil) async -> MicState {
+        let size = window.frame.size
+        guard size.width >= 320, size.height >= 52, !Task.isCancelled else { return .unknown }
+        let filter = SCContentFilter(desktopIndependentWindow:window)
+        let cfg = SCStreamConfiguration()
+        cfg.showsCursor = false
+        cfg.ignoreShadowsSingleWindow = true
+        cfg.ignoreGlobalClipSingleWindow = true
+        cfg.includeChildWindows = true
+        let scale = min(2, 5120 / max(size.width,size.height))
+        cfg.width = Int((size.width * scale).rounded())
+        cfg.height = Int((size.height * scale).rounded())
+        guard let frame = try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:cfg),
+              !Task.isCancelled else { return .unknown }
+        let height = min(frame.height,Int((82 * CGFloat(frame.height) / size.height).rounded(.up)))
+        // Screen sharing may move the controls into a floating top toolbar.
+        for y in [frame.height-height,0] {
+            let strip = CGRect(x:0,y:y,width:frame.width,height:height)
+            guard let image = frame.cropping(to:strip) else { continue }
+            let state = recognize(image,onToolbar:onToolbar)
+            if state != .unknown || frame.height == height { return state }
+        }
+        return .unknown
+    }
+
+    static func recognize(_ image:CGImage, onToolbar: (() -> Void)? = nil) -> MicState {
         if image.width > 720 {
             // Full-width OCR can drop a short label. Overlap slices so neighbouring
             // controls are seen together even when the toolbar is centred.
             for x in stride(from:0,to:image.width-280,by:420) {
+                guard !Task.isCancelled else { return .unknown }
                 let rect = CGRect(x:x,y:0,width:min(720,image.width-x),height:image.height)
                 if let tile = image.cropping(to:rect) {
-                    let state = recognize(tile)
+                    let state = recognize(tile,onToolbar:onToolbar)
                     if state != .unknown { return state }
                 }
             }
@@ -55,13 +84,17 @@ enum MeetingToolbar {
             let label = text.string.replacingOccurrences(of:" ",with:"").lowercased()
             buttons.append((label,item.boundingBox))
         }
-        return interpret(buttons)
+        return interpret(buttons,onToolbar:onToolbar)
     }
 
-    static func interpret(_ buttons:[(String,CGRect)]) -> MicState {
+    static func interpret(_ buttons:[(String,CGRect)], onToolbar: (() -> Void)? = nil) -> MicState {
         // Require another meeting control on the same row to avoid matching chat messages.
         let peers:Set<String> = ["开启视频","关闭视频","打开视频","开始视频","開啟視頻","關閉視頻",
-            "共享屏幕","共享屏","共享螢幕","停止共享","startvideo","stopvideo","sharescreen","聊天","应用"]
+            "共享屏幕","共享屏","共享螢幕","停止共享","新的共享","暂停共享","结束共享","startvideo","stopvideo","sharescreen","聊天","应用"]
+        let controls = buttons.filter { peers.contains($0.0) }
+        if controls.contains(where:{ name,box in
+            controls.contains { $0.0 != name && abs($0.1.midY-box.midY) < 0.09 }
+        }) { onToolbar?() }
         var result = MicState.unknown
         for (label,box) in buttons where box.midY < 0.62 {
             let state = MicState.action(label)
@@ -77,11 +110,11 @@ enum MeetingToolbar {
 }
 
 final class TencentMicMonitor: @unchecked Sendable {
+    private(set) var sawControls = false
     private var cached: AXUIElement?
     private var lastScan: TimeInterval = -10
     private var task: Task<Void,Never>?
     private var windows:[SCWindow] = []
-    private var displays:[SCDisplay] = []
     private var lastWindows = -10.0
     private var selectedID: CGWindowID?
     private let update: (MicState) -> Void
@@ -112,7 +145,6 @@ final class TencentMicMonitor: @unchecked Sendable {
                 windows = []
                 return .unknown
             }
-            displays = content.displays
             windows = content.windows.filter {
                 $0.owningApplication?.bundleIdentifier == "com.tencent.meeting" &&
                 $0.frame.width >= 320 && $0.frame.height >= 52
@@ -126,30 +158,10 @@ final class TencentMicMonitor: @unchecked Sendable {
         }
         for window in windows.prefix(3) {
             guard !Task.isCancelled else { return .unknown }
-            let w = window.frame.width, h = min(82,window.frame.height)
-            let toolbar = CGRect(x:window.frame.minX,y:window.frame.maxY-h,width:w,height:h)
-            var regions:[(SCContentFilter,CGRect)] = []
-            // Only include this application's window, even if a different app covers the toolbar.
-            if window.isOnScreen, let screen = displays.first(where:{$0.frame.intersects(toolbar)}) {
-                let visible = screen.frame.intersection(toolbar)
-                if visible.width >= 280 && visible.height >= 50 {
-                    let content = SCContentFilter(display:screen,including:[window])
-                    regions.append((content,visible.offsetBy(dx:-screen.frame.minX,dy:-screen.frame.minY)))
-                }
-            }
-            regions.append((SCContentFilter(desktopIndependentWindow:window),
-                            CGRect(x:0,y:window.frame.height-h,width:w,height:h)))
-            for (filter,rect) in regions {
-                guard !Task.isCancelled else { return .unknown }
-                let cfg = SCStreamConfiguration()
-                cfg.showsCursor = false
-                cfg.ignoreShadowsSingleWindow = true
-                cfg.includeChildWindows = true
-                cfg.sourceRect = rect
-                cfg.width = Int(rect.width*2); cfg.height = Int(rect.height*2)
-                guard let image = try? await SCScreenshotManager.captureImage(contentFilter:filter,configuration:cfg) else { continue }
-                let state = MeetingToolbar.recognize(image)
-                if state != .unknown { selectedID = window.windowID; return state }
+            let state = await MeetingToolbar.read(window:window) { self.sawControls = true }
+            if state != .unknown {
+                selectedID = window.windowID
+                return state
             }
         }
         return .unknown

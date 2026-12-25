@@ -9,7 +9,7 @@ import AVFoundation
             let stored = RecordingStorage(home:folder.appendingPathComponent("默认"),
                                           settingsFile:folder.appendingPathComponent("app/Storage.json"))
             precondition(stored.root.path == expected)
-            precondition(stored.folder(for:Date(),tencent:true).deletingLastPathComponent().path == expected)
+            precondition(stored.folder(for:Date(),source:.meeting).deletingLastPathComponent().path == expected)
             print("独立进程读回上次选择",stored.root.lastPathComponent)
             return
         }
@@ -30,13 +30,12 @@ import AVFoundation
         precondition(store.root.path == other.path)
         for (i,location) in [third,other,home].enumerated() {
             try store.select(location)
-            let dir = store.folder(for:Date(),tencent:true)
+            let dir = store.folder(for:Date(),source:.meeting)
             precondition(dir.deletingLastPathComponent().path == location.path)
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
-            let wav = dir.appendingPathComponent("会议声音.wav")
-            let track = try Track(wav)
-            try track.pad(to:1600)
-            track.close()
+            let wav = dir.appendingPathComponent(i == 0 ? "会议声音.wav" : "完整录音.wav")
+            let writer = try RecordingWriter(wav)
+            try writer.finish(to:1600)
             let saved = try AVAudioFile(forReading:wav)
             precondition(saved.length == 1600)
             precondition(store.recordings(excluding:nil).count == i+1)
